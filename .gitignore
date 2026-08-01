@@ -1,0 +1,6 @@
+bin/
+.env
+coverage.out
+k6-*.json
+*.test
+*.out
