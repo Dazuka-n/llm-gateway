@@ -1,0 +1,96 @@
+name: llm-gateway
+
+services:
+  redis:
+    image: redis/redis-stack-server:7.4.0-v1   # vector search needed for the semantic cache (ADR-005)
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway
+      POSTGRES_DB: gateway
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+
+  migrate:
+    image: migrate/migrate:v4.18.1
+    volumes:
+      - ../../migrations:/migrations:ro
+    command: ["-path", "/migrations", "-database", "postgres://gateway:gateway@postgres:5432/gateway?sslmode=disable", "up"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Two instances so the chaos test can break provider A while B stays healthy.
+  mock-upstream:
+    build: ./mock-upstream
+    environment:
+      PROVIDER_NAME: mock-a
+      FAIL_RATE: ${MOCK_FAIL_RATE:-0}
+      LATENCY_MS: ${MOCK_LATENCY_MS:-20}
+    ports: ["9000:9000"]
+
+  mock-upstream-b:
+    build: ./mock-upstream
+    environment:
+      PROVIDER_NAME: mock-b
+      FAIL_RATE: "0"
+      LATENCY_MS: ${MOCK_LATENCY_MS:-20}
+    ports: ["9001:9000"]
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile
+    env_file: ../../.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgres://gateway:gateway@postgres:5432/gateway?sslmode=disable
+      ANTHROPIC_BASE_URL: http://mock-upstream:9000
+      OPENAI_BASE_URL: http://mock-upstream-b:9000
+    ports: ["8080:8080"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      mock-upstream:
+        condition: service_started
+      mock-upstream-b:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          cpus: "1"        # load numbers are quoted for a 1-vCPU container (ADR-001)
+          memory: 256M
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: [observability]
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: [observability]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
