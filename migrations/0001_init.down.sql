@@ -1,0 +1,3 @@
+DROP VIEW IF EXISTS usage_daily;
+DROP TABLE IF EXISTS usage_events;
+DROP TABLE IF EXISTS api_keys;
