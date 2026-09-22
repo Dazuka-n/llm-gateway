@@ -1,0 +1,125 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.1
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -race -coverprofile=coverage.out ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.out
+
+  integration:
+    runs-on: ubuntu-latest   # Docker is available for testcontainers-go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -race -tags integration ./test/...
+
+  build-image:
+    runs-on: ubuntu-latest
+    needs: [lint, unit]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  load-smoke:
+    runs-on: ubuntu-latest
+    needs: [unit]
+    env:
+      ADMIN_TOKEN: ci-admin-token
+    steps:
+      - uses: actions/checkout@v4
+      - name: compose up
+        run: |
+          cp .env.example .env
+          sed -i "s/^ADMIN_TOKEN=.*/ADMIN_TOKEN=$ADMIN_TOKEN/" .env
+          docker compose -f infra/docker/compose.yml up -d --build gateway mock-upstream mock-upstream-b redis postgres
+      - name: wait for /readyz
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8080/readyz && exit 0
+            sleep 2
+          done
+          docker compose -f infra/docker/compose.yml logs gateway
+          exit 1
+      - name: create key
+        run: echo "GW_KEY=$(scripts/create_key.sh ci 6000 1000000 | sed -n 's/.*"key":"\([^"]*\)".*/\1/p')" >> "$GITHUB_ENV"
+      - uses: grafana/setup-k6-action@v1
+      - uses: grafana/run-k6-action@v1
+        env:
+          GW_KEY: ${{ env.GW_KEY }}
+          DURATION: 30s
+          RPS: 200
+          STREAM_VUS: 10
+        with:
+          path: infra/k6/load.js
+          flags: --summary-export=k6-smoke.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k6-smoke
+          path: k6-smoke.json
+      - name: gateway logs on failure
+        if: failure()
+        run: docker compose -f infra/docker/compose.yml logs gateway
