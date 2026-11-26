@@ -1,0 +1,12 @@
+.git
+.github
+bin/
+docs/
+infra/
+scripts/
+test/
+*.md
+.env
+.env.*
+coverage.out
+k6-*.json
